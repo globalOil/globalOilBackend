@@ -5,6 +5,7 @@ import csv
 import hashlib
 import json
 import re
+from functools import lru_cache
 from collections import defaultdict
 from pathlib import Path
 
@@ -21,6 +22,25 @@ FOAM = {"Espuma Seq I": ("Secuencia I", "EI", "FI"), "Espuma Seq II": ("Secuenci
 
 def norm(value):
     return re.sub(r"\s*-\s*", "-", " ".join(str(value or "").split())).strip()
+
+
+@lru_cache(maxsize=1)
+def lubricant_homologations():
+    """Approved spreadsheet columns only; never use speculative candidates."""
+    path = Path(__file__).with_name("homologacion_lubricantes.csv")
+    result = {}
+    with path.open(encoding="utf-8-sig", newline="") as source:
+        for row in csv.DictReader(source):
+            key = norm(row["origen"]).casefold()
+            item = (norm(row["fabricante"]), norm(row["referencia"]))
+            if key in result and result[key] != item:
+                raise ValueError(f"Homologación de lubricante contradictoria: {row['origen']}")
+            result[key] = item
+    return result
+
+
+def homologate_lubricant(value):
+    return lubricant_homologations().get(norm(value).casefold())
 
 
 def normalized_numeric_measurement(value):
@@ -193,11 +213,17 @@ def main():
         lubricant = norm(row.get("LUBRICANTE"))
         if lubricant:
             brand, reference, status = "", lubricant, "PENDIENTE_REVISION"
-            for pattern, candidate in BRANDS:
-                if re.search(pattern, lubricant, re.I):
-                    brand, status = candidate, "CONFIRMADA_POR_REGLA"
-                    reference = norm(re.sub(pattern, "", lubricant, flags=re.I)).strip(" -/") or lubricant
-                    break
+            homologation = homologate_lubricant(lubricant)
+            if homologation and homologation[1]:
+                brand, reference = homologation
+                brand = "" if brand.casefold() == "desconocido" else brand
+                status = "CONFIRMADA_POR_REGLA" if brand else "PENDIENTE_REVISION"
+            elif homologation is None:
+                for pattern, candidate in BRANDS:
+                    if re.search(pattern, lubricant, re.I):
+                        brand, status = candidate, "CONFIRMADA_POR_REGLA"
+                        reference = norm(re.sub(pattern, "", lubricant, flags=re.I)).strip(" -/") or lubricant
+                        break
             lubricants[lubricant] = {"origen": lubricant, "marca": brand, "referencia": reference, "estado": status}
     write_csv(args.artifacts / "homologacion" / "puntos_medicion.csv", point_rows, ["empresa_origen", "maquina_origen", "punto_origen", "lubricantes_historicos", "tipos_historicos", "placas_historicas", "codigo_punto", "nombre_punto", "estado"])
     lubricant_rows = sorted(lubricants.values(), key=lambda item: item["origen"].casefold())

@@ -44,10 +44,15 @@ def main():
         # band.  Map it as the operative maximum and keep yellow disabled.
         if item and leaf: by_system.setdefault(item['id'],{})[leaf['codigo']]={'operador':'max','max_aceptable':str(rule['max_critico']),'usar_amarillo':False}
     criteria=[]
+    omitted=[]
     for item in catalog['items']:
+        if not by_system.get(item['id']):
+            omitted.append({'nombre':item['nombre'],'codigo':item['codigo'],'motivo':'Sin límites de metales en la fuente'})
+            continue
         criteria.append({'nombre':item['nombre'],'codigo':f'sistema_{item["codigo"]}','tipo_criterio':'catalogo_item','catalogo_item':item['id'],'valor':item['nombre'],'valores':by_system.get(item['id'],{}),'selecciones_catalogo':[{'catalogo':catalog['id'],'item':item['id']}]})
+    if not criteria: raise RuntimeError('No hay límites de metales válidos; no se enviará una configuración vacía.')
     payload={'prueba':test['id'],'fuente':'catalogos','catalogos':[{'catalogo':catalog['id'],'campo_tecnico_muestra':sample_field['id']}],'modo_seleccion':'desde_muestra_editable','publicar':True,'decision':{'nombre':'Metales por sistema','campos':[]},'campos':[{**leaf,'origen_limite':'catalogo','operador':'max','tipo_comparacion':'numerica','participa':True,'evalua':True} for leaf in leaves],'criterios':criteria}
     out=api.post('technical-config/limit-sources/configure/',payload)
-    report=a.artifacts/'reports'/'configuracion_limites_elementos_api.json';report.write_text(json.dumps({'response':out,'rule_count':len(rules)},ensure_ascii=False,indent=2)+'\n',encoding='utf-8')
+    report=a.artifacts/'reports'/'configuracion_limites_elementos_api.json';report.write_text(json.dumps({'response':out,'rule_count':len(rules),'omitidos':omitted},ensure_ascii=False,indent=2)+'\n',encoding='utf-8')
     print(json.dumps({'mode':'apply','source_id':out['id'],'version':out['version'],'criteria':len(criteria),'fields':len(leaves),'configured_max_rules':len(rules),'report':str(report)},ensure_ascii=False))
 if __name__=='__main__':main()

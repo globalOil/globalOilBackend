@@ -88,6 +88,7 @@ if [[ "$APPLY" == false ]]; then
   "$PYTHON" scripts/load_technical_catalogs_via_api.py "${COMMON[@]}"
   "$PYTHON" scripts/load_compound_tests_via_api.py --base-url "$BASE_URL"
   "$PYTHON" scripts/load_physical_tests_via_api.py --base-url "$BASE_URL"
+  "$PYTHON" scripts/load_measurement_units_via_api.py --base-url "$BASE_URL"
   for script in configure_iso4406_limits_via_api.py configure_element_limits_via_api.py configure_degradation_limits_via_api.py configure_viscosity_limits_via_api.py configure_viscosity_40c_limits_via_api.py configure_viscosity_index_limits_via_api.py configure_flash_point_limits_via_api.py configure_foam_limits_via_api.py verify_limit_configuration_via_api.py load_historic_samples_via_api.py; do
     "$PYTHON" "scripts/$script" "${COMMON[@]}"
   done
@@ -108,6 +109,7 @@ ETL_ACCOUNT_PASSWORD="$PASSWORD" "$PYTHON" manage.py synchronize_import_accounts
 "$PYTHON" scripts/ensure_historical_management_types_via_api.py --base-url "$BASE_URL" --email "$EMAIL" --password "$PASSWORD"
 "$PYTHON" scripts/load_compound_tests_via_api.py --base-url "$BASE_URL" "${AUTH[@]}"
 "$PYTHON" scripts/load_physical_tests_via_api.py --base-url "$BASE_URL" "${AUTH[@]}"
+"$PYTHON" scripts/load_measurement_units_via_api.py --base-url "$BASE_URL" "${AUTH[@]}"
 for script in configure_iso4406_limits_via_api.py configure_element_limits_via_api.py configure_degradation_limits_via_api.py configure_viscosity_limits_via_api.py configure_viscosity_40c_limits_via_api.py configure_viscosity_index_limits_via_api.py configure_flash_point_limits_via_api.py configure_foam_limits_via_api.py verify_limit_configuration_via_api.py load_historic_samples_via_api.py repair_historic_sample_dates_via_api.py advance_compound_workflow_via_api.py; do
   "$PYTHON" "scripts/$script" "${COMMON[@]}" "${AUTH[@]}"
 done
