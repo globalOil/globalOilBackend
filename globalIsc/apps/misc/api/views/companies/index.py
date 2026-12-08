@@ -1,4 +1,6 @@
 from django.db import transaction
+from django.db.models import Q
+from django.conf import settings
 from django.utils import timezone
 from rest_framework import status, viewsets
 from rest_framework.decorators import action
@@ -38,6 +40,11 @@ class EmpresaViewSet(viewsets.ModelViewSet):
                 self.action in {"list", "estadisticas", "buscar"}
                 and str(self.request.query_params.get("include_internal", "")).lower() not in {"1", "true", "yes"}
             ):
+                # Global Oil also operates its own samples. Reuse its existing
+                # internal company as an operational client, while keeping
+                # other internal tenants (such as DATAIA Oil Lab) hidden.
+                if settings.REPORT_BRAND == "globaloil":
+                    return queryset.filter(Q(is_internal=False) | Q(is_internal=True, nombre__iexact="Global Oil"))
                 return queryset.filter(is_internal=False)
             return queryset
         return queryset.filter(id=user.empresa_id)

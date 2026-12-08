@@ -1,9 +1,12 @@
 import json
+from io import BytesIO
 from datetime import date
 
 from django.test import TestCase
 from django.utils import timezone
 from rest_framework.test import APIClient
+from django.core.files.uploadedfile import SimpleUploadedFile
+from openpyxl import Workbook, load_workbook
 
 from apps.misc.api.models.companies.index import Empresa
 from apps.misc.api.models.dynamicTechnicalConfig.index import (
@@ -75,6 +78,100 @@ class ResultEntryTests(TestCase):
         ]
 
         self.assertEqual(_sample_review_status(self.muestra, tests), "Crítica")
+
+    def test_prepare_batch_interpretations_saves_pending_once_and_preserves_existing(self):
+        self.muestra.is_revisado = True
+        self.muestra.save(update_fields=["is_revisado"])
+        existing = Muestra.objects.create(lote=self.lote, fecha_toma=timezone.now(), usuario_registro=self.user, is_revisado=True, campos_adicionales={"interpretacion": {"guardada": True, "conclusion": "Ya revisada"}})
+        unreviewed = Muestra.objects.create(lote=self.lote, fecha_toma=timezone.now(), usuario_registro=self.user, is_revisado=False)
+        url = f"/api/lubrication/interpretation/batches/{self.lote.pk}/prepare-pending/"
+        response = self.client.post(url, {}, format="json")
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data["guardadas"], 1)
+        self.muestra.refresh_from_db()
+        existing.refresh_from_db()
+        unreviewed.refresh_from_db()
+        self.assertTrue(self.muestra.campos_adicionales["interpretacion"]["guardada"])
+        self.assertEqual(existing.campos_adicionales["interpretacion"]["conclusion"], "Ya revisada")
+        self.assertFalse((unreviewed.campos_adicionales or {}).get("interpretacion"))
+        self.assertEqual(VersionInterpretacion.objects.filter(muestra=self.muestra).count(), 1)
+        again = self.client.post(url, {}, format="json")
+        self.assertEqual(again.data["guardadas"], 0)
+        self.assertEqual(VersionInterpretacion.objects.filter(muestra=self.muestra).count(), 1)
+
+    def test_bulk_interpretation_import_preserves_unmodified_sections(self):
+        self.muestra.is_revisado = True
+        self.muestra.campos_adicionales = {"interpretacion": {
+            "conclusion": "Conclusión anterior", "comentarios_predefinidos": ["Predefinido"],
+            "comentarios_manuales": ["Anterior"], "graficas_activas": True, "graficas_seleccionadas": ["FOAM"],
+        }}
+        self.muestra.save(update_fields=["is_revisado", "campos_adicionales"])
+        book = Workbook()
+        sheet = book.active
+        sheet.title = "Interpretaciones"
+        sheet.append(["muestra", "comentarios", "conclusion"])
+        sheet.append([self.muestra.pk, "Comentario nuevo", ""])
+        stream = BytesIO()
+        book.save(stream)
+        file = SimpleUploadedFile("interpretaciones.xlsx", stream.getvalue(), content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+        response = self.client.post(f"/api/lubrication/interpretation/batches/{self.lote.pk}/excel-import/", {"file": file}, format="multipart")
+        self.assertEqual(response.status_code, 200, response.data)
+        self.muestra.refresh_from_db()
+        data = self.muestra.campos_adicionales["interpretacion"]
+        self.assertEqual(data["comentarios_manuales"], ["Comentario nuevo"])
+        self.assertEqual(data["conclusion"], "Conclusión anterior")
+        self.assertEqual(data["comentarios_predefinidos"], ["Predefinido"])
+        self.assertEqual(data["graficas_seleccionadas"], ["FOAM"])
+        self.assertEqual(VersionInterpretacion.objects.filter(muestra=self.muestra).count(), 1)
+
+    def test_bulk_interpretation_template_contains_batch_samples(self):
+        self.sample_test.estado_asignacion = "confirmada"
+        self.sample_test.is_revisada = True
+        self.sample_test.save(update_fields=["estado_asignacion", "is_revisada"])
+        Resultado.objects.create(
+            prueba_muestra=self.sample_test, fecha_medicion=timezone.now(), usuario_medicion=self.user,
+            resultado=json.dumps({"fields": [{"key": "zinc", "label": "Zn", "unidad": "ppm"}], "values": [{"key": "zinc", "value": "22"}]}),
+        )
+        response = self.client.get(f"/api/lubrication/interpretation/batches/{self.lote.pk}/excel-template/")
+        self.assertEqual(response.status_code, 200)
+        book = load_workbook(BytesIO(response.content), read_only=True)
+        rows = list(book["Interpretaciones"].values)
+        self.assertEqual(rows[0][:3], ("muestra", "comentarios", "conclusion"))
+        self.assertEqual(rows[1][0], self.muestra.pk)
+        self.assertIn("Zn: 22 ppm", rows[1][3])
+        details = list(book["Resultados"].values)
+        self.assertEqual(details[1][:5], (self.muestra.pk, "Espuma", "Zn", "22", "ppm"))
+        self.assertIn("Instrucciones", book.sheetnames)
+
+    def test_bulk_interpretation_template_with_results_can_be_imported(self):
+        self.muestra.is_revisado = True
+        self.muestra.save(update_fields=["is_revisado"])
+        response = self.client.get(f"/api/lubrication/interpretation/batches/{self.lote.pk}/excel-template/")
+        book = load_workbook(BytesIO(response.content))
+        book["Interpretaciones"]["B2"] = "Análisis del resultado"
+        stream = BytesIO()
+        book.save(stream)
+        file = SimpleUploadedFile("interpretaciones.xlsx", stream.getvalue())
+        response = self.client.post(f"/api/lubrication/interpretation/batches/{self.lote.pk}/excel-import/", {"file": file}, format="multipart")
+        self.assertEqual(response.status_code, 200, response.data)
+        self.muestra.refresh_from_db()
+        self.assertEqual(self.muestra.campos_adicionales["interpretacion"]["comentarios_manuales"], ["Análisis del resultado"])
+
+    def test_bulk_interpretation_import_is_atomic_when_a_row_is_invalid(self):
+        self.muestra.is_revisado = True
+        self.muestra.save(update_fields=["is_revisado"])
+        book = Workbook()
+        sheet = book.active
+        sheet.title = "Interpretaciones"
+        sheet.append(["muestra", "comentarios", "conclusion"])
+        sheet.append([self.muestra.pk, "Nuevo comentario", ""])
+        sheet.append(["MUESTRA-AJENA", "No debe guardarse", ""])
+        stream = BytesIO()
+        book.save(stream)
+        file = SimpleUploadedFile("interpretaciones.xlsx", stream.getvalue())
+        response = self.client.post(f"/api/lubrication/interpretation/batches/{self.lote.pk}/excel-import/", {"file": file}, format="multipart")
+        self.assertEqual(response.status_code, 400, response.data)
+        self.assertFalse(VersionInterpretacion.objects.filter(muestra=self.muestra).exists())
 
     def test_predefined_comments_only_come_from_technical_field_configuration(self):
         source = PruebaFuenteLimite.objects.create(
@@ -182,6 +279,33 @@ class ResultEntryTests(TestCase):
         headers = [cell.value for cell in workbook.active[1]]
         self.assertTrue(any(str(value).startswith("Estado |") for value in headers))
         self.assertTrue(any(str(value).startswith("Regla |") for value in headers))
+
+    def test_result_template_with_more_than_twenty_sheets_is_accepted(self):
+        response = self.client.get("/api/lubrication/result-entry/excel/template/", {"lote": self.lote.id, "modo": "consolidado"})
+        self.assertEqual(response.status_code, 200)
+        workbook = load_workbook(BytesIO(response.content))
+        workbook["Resultados"]["L2"] = 12
+        for number in range(25):
+            sheet = workbook.create_sheet(f"Extra{number}")
+            sheet.append([cell.value for cell in workbook["Resultados"][1]])
+        output = BytesIO()
+        workbook.save(output)
+        upload = SimpleUploadedFile("resultados.xlsx", output.getvalue(), content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+        preview = self.client.post("/api/lubrication/result-entry/excel/preview/", {"file": upload}, format="multipart")
+        self.assertEqual(preview.status_code, 200, preview.data)
+        self.assertTrue(preview.data["valid"])
+        self.assertEqual(preview.data["rows_valid"], 1)
+
+    def test_template_reuses_validation_for_multiple_samples(self):
+        other = Muestra.objects.create(lote=self.lote, fecha_toma=timezone.now(), usuario_registro=self.user)
+        PruebaMuestra.objects.create(muestra=other, prueba=self.prueba, usuario_solicitud=self.user)
+        response = self.client.get("/api/lubrication/result-entry/excel/template/", {"lote": self.lote.id, "modo": "consolidado"})
+        self.assertEqual(response.status_code, 200)
+        sheet = load_workbook(BytesIO(response.content))["Resultados"]
+        decimal_rules = [rule for rule in sheet.data_validations.dataValidation if rule.type == "decimal"]
+        self.assertEqual(len(decimal_rules), 1)
+        self.assertIn("L2", decimal_rules[0].sqref)
+        self.assertIn("L3", decimal_rules[0].sqref)
 
     def test_upload_template_supports_both_layouts_and_typed_validation(self):
         result = PruebaResultado.objects.create(prueba=self.prueba, nombre="Presencia")
@@ -354,6 +478,31 @@ class ResultEntryTests(TestCase):
         result = Resultado.objects.get(prueba_muestra=self.sample_test)
         self.assertEqual(json.loads(result.resultado)["values"][0]["value"], "12.5")
 
+    def test_review_sample_details_match_full_batch_and_reject_another_batch(self):
+        base = f"/api/lubrication/review-results/batches/{self.lote.pk}/"
+        summary = self.client.get(base, {"resumen": "1"})
+        detail = self.client.get(f"{base}samples/{self.muestra.pk}/")
+        full = self.client.get(base)
+        self.assertEqual(summary.status_code, 200, summary.data)
+        self.assertEqual(detail.status_code, 200, detail.data)
+        self.assertEqual(summary.data["sample_tests"], [])
+        self.assertEqual(detail.data["sample_tests"], [row for row in full.data["sample_tests"] if row["muestra"] == self.muestra.pk])
+        other_batch = LoteMuestras.objects.create(fecha_envio=date.today(), usuario_registro=self.user)
+        other_sample = Muestra.objects.create(lote=other_batch, fecha_toma=timezone.now(), usuario_registro=self.user)
+        self.assertEqual(self.client.get(f"{base}samples/{other_sample.pk}/").status_code, 404)
+
+    def test_compact_entry_batch_matches_full_test_identifiers_and_status(self):
+        url = f"/api/lubrication/result-entry/batches/{self.lote.id}/"
+        full = self.client.get(url)
+        compact = self.client.get(url, {"resumen": "1"})
+        self.assertEqual(full.status_code, 200)
+        self.assertEqual(compact.status_code, 200)
+        self.assertEqual(compact.data["muestras"], full.data["muestras"])
+        self.assertEqual(
+            [(x["id"], x["muestra_id"], x["prueba"]["id"], x["estatus"]) for x in compact.data["sample_tests"]],
+            [(x["id"], x["muestra_id"], x["prueba"]["id"], x["estatus"]) for x in full.data["sample_tests"]],
+        )
+
     def test_confirm_all_batch_results_promotes_complete_drafts(self):
         form = self.client.get(
             f"/api/lubrication/result-entry/sample-tests/{self.sample_test.id}/form/"
@@ -380,6 +529,61 @@ class ResultEntryTests(TestCase):
         self.assertTrue(self.sample_test.completada)
         result = Resultado.objects.get(prueba_muestra=self.sample_test)
         self.assertEqual(result.estatus, "preliminar")
+
+    def test_partial_results_require_explicit_opt_in_and_keep_zero(self):
+        result = PruebaResultado.objects.create(prueba=self.prueba, nombre="Elementos")
+        division = PruebaResultadoDivision.objects.create(resultado=result, es_principal=True)
+        for name in ("Zn", "Ag"):
+            PruebaResultadoComponente.objects.create(division=division, nombre=name, acronimo=name)
+        form = self.client.get(f"/api/lubrication/result-entry/sample-tests/{self.sample_test.id}/form/")
+        fields = form.data["fields"]
+        values = [{"key": fields[0]["key"], "value": "0"}, {"key": fields[1]["key"], "value": ""}]
+        url = f"/api/lubrication/result-entry/sample-tests/{self.sample_test.id}/confirm/"
+        rejected = self.client.post(url, {"values": values}, format="json")
+        self.assertEqual(rejected.status_code, 400)
+        accepted = self.client.post(url, {"values": values, "permitir_resultados_parciales": True}, format="json")
+        self.assertEqual(accepted.status_code, 200, accepted.data)
+        payload = json.loads(Resultado.objects.get(prueba_muestra=self.sample_test).resultado)
+        self.assertEqual([item["value"] for item in payload["values"]], ["0"])
+        self.assertTrue(payload["permitir_resultados_parciales"])
+
+    def test_partial_result_cannot_be_confirmed_without_any_value(self):
+        form = self.client.get(f"/api/lubrication/result-entry/sample-tests/{self.sample_test.id}/form/")
+        response = self.client.post(
+            f"/api/lubrication/result-entry/sample-tests/{self.sample_test.id}/confirm/",
+            {"values": [{"key": form.data["fields"][0]["key"], "value": ""}], "permitir_resultados_parciales": True},
+            format="json",
+        )
+        self.assertEqual(response.status_code, 400)
+
+    def test_partial_draft_preserves_observation_without_value(self):
+        form = self.client.get(f"/api/lubrication/result-entry/sample-tests/{self.sample_test.id}/form/")
+        key = form.data["fields"][0]["key"]
+        data = {"values": [{"key": key, "value": "", "observacion": "22"}], "permitir_resultados_parciales": True}
+        response = self.client.post(f"/api/lubrication/result-entry/sample-tests/{self.sample_test.id}/save-draft/", data, format="json")
+        self.assertEqual(response.status_code, 200, response.data)
+        payload = json.loads(Resultado.objects.get(prueba_muestra=self.sample_test).resultado)
+        self.assertEqual(payload["values"][0]["observacion"], "22")
+        response = self.client.post(f"/api/lubrication/result-entry/batches/{self.lote.id}/confirm-all/", {}, format="json")
+        self.assertEqual(response.status_code, 400)
+
+    def test_confirm_all_accepts_explicitly_partial_draft(self):
+        result = PruebaResultado.objects.create(prueba=self.prueba, nombre="Elementos")
+        division = PruebaResultadoDivision.objects.create(resultado=result, es_principal=True)
+        for name in ("Zn", "Ag"):
+            PruebaResultadoComponente.objects.create(division=division, nombre=name, acronimo=name)
+        form = self.client.get(f"/api/lubrication/result-entry/sample-tests/{self.sample_test.id}/form/")
+        fields = form.data["fields"]
+        response = self.client.post(
+            f"/api/lubrication/result-entry/sample-tests/{self.sample_test.id}/save-draft/",
+            {"values": [{"key": fields[0]["key"], "value": "12"}, {"key": fields[1]["key"], "value": ""}],
+             "permitir_resultados_parciales": True}, format="json",
+        )
+        self.assertEqual(response.status_code, 200, response.data)
+        response = self.client.post(f"/api/lubrication/result-entry/batches/{self.lote.id}/confirm-all/", {}, format="json")
+        self.assertEqual(response.status_code, 200, response.data)
+        self.sample_test.refresh_from_db()
+        self.assertTrue(self.sample_test.completada)
 
     def test_numeric_result_accepts_detection_limit_qualifier_without_coercion(self):
         form = self.client.get(

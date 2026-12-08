@@ -4,7 +4,7 @@ from unittest.mock import patch
 from django.core.management import call_command
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db.models import F
-from django.test import TestCase
+from django.test import TestCase, override_settings
 from django.utils import timezone
 from openpyxl import Workbook
 from rest_framework.test import APIClient
@@ -734,17 +734,21 @@ class CompanyApiTests(TestCase):
         self.assertEqual(self.empresa.nombre, "Cliente alias")
         self.assertEqual(self.empresa.direccion, "Direccion alias")
 
-    def test_global_company_is_hidden_from_operational_company_lists_unless_requested(self):
+    @override_settings(REPORT_BRAND="globaloil")
+    def test_global_company_is_available_for_its_own_operational_samples(self):
         internal, _ = Empresa.objects.get_or_create(
             nit="GLOBAL-OIL-INTERNAL",
             defaults={"nombre": "Global Oil", "is_internal": True},
         )
         internal.is_internal = True
-        internal.save(update_fields=["is_internal"])
+        internal.nombre = "Global Oil"
+        internal.save(update_fields=["is_internal", "nombre"])
+        hidden = Empresa.objects.create(nombre="Empresa interna distinta", is_internal=True)
 
         response = self.client.get("/api/companies/")
         self.assertEqual(response.status_code, 200, response.data)
-        self.assertNotIn(internal.id, [item["id"] for item in response.data])
+        self.assertIn(internal.id, [item["id"] for item in response.data])
+        self.assertNotIn(hidden.id, [item["id"] for item in response.data])
 
         response = self.client.get("/api/companies/?include_internal=true")
         self.assertEqual(response.status_code, 200, response.data)

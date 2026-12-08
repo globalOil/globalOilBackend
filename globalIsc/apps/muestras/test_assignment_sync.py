@@ -2,6 +2,8 @@ import json
 from datetime import date
 
 from django.test import TestCase
+from django.db import connection
+from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 
 from apps.misc.api.models.pruebas.index import Prueba
@@ -76,6 +78,20 @@ class AssignmentSyncTests(TestCase):
         self.assertEqual(second.updated, 0)
         self.assertEqual(second.unchanged, 1)
         self.assertEqual(PruebaMuestra.objects.count(), 1)
+
+    def test_two_hundred_samples_do_not_query_per_sample(self):
+        Muestra.objects.bulk_create([
+            Muestra(id=f"MSCALE{number:04d}", lote=self.batch, fecha_toma=timezone.now(), usuario_registro=self.user)
+            for number in range(198)
+        ])
+        samples = list(Muestra.objects.filter(lote=self.batch))
+        with CaptureQueriesContext(connection) as queries:
+            result = synchronize_batch_assignments(
+                lote=self.batch, muestras=samples, pruebas=[self.item(self.first_test)],
+                estado_asignacion="confirmada", lote_predefinido=None, user=self.user,
+            )
+        self.assertEqual(result.created, 200)
+        self.assertLess(len(queries), 20)
 
     def test_absent_unprotected_assignment_is_removed(self):
         self.sync([self.item(self.first_test), self.item(self.second_test)])

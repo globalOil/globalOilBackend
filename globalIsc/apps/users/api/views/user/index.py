@@ -6,6 +6,7 @@ from django.utils import timezone
 from rest_framework.views import APIView
 from django.conf import settings
 from django.core.mail import send_mail
+from backend.email_templates import transactional_email_html
 from apps.users.api.models.index import EmailVerificationToken, PasswordResetToken
 from apps.users.api.services import audit_user_action, user_has_permission
 from apps.users.api.serializers.index import (
@@ -272,6 +273,7 @@ class UserRegistrationView(generics.CreateAPIView):
                 settings.DEFAULT_FROM_EMAIL,
                 [user.email],
                 fail_silently=False,
+                html_message=transactional_email_html(subject, message, verification_url, "Verificar correo"),
             )
         except Exception as e:
             logger.error(f"Error enviando email de verificación: {str(e)}")

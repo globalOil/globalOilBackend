@@ -67,8 +67,10 @@ class Command(BaseCommand):
             if not options["dry_run"]:
                 user.set_password(password)
 
-            # A Global account is intentionally not attached to a customer.
-            if user.role == User.Role.GLOBAL or user.is_superuser:
+            # Internal roles retain their operational profile. Treating a
+            # laboratorist as a customer replaces their role with read-only
+            # company access when the ETL is run again.
+            if user.role in (User.Role.GLOBAL, User.Role.LABORATORISTA, User.Role.OPERARIO) or user.is_superuser:
                 if not options["dry_run"]:
                     user.save(update_fields=["password"])
                 continue
