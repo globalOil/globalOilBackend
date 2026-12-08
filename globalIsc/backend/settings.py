@@ -60,10 +60,15 @@ if IS_PRODUCTION:
     for _setting in (
         "DJANGO_ALLOWED_HOSTS", "CORS_ALLOWED_ORIGINS", "CSRF_TRUSTED_ORIGINS",
         "POSTGRES_DB", "POSTGRES_USER", "POSTGRES_PASSWORD", "POSTGRES_HOST",
-        "REDIS_URL", "EMAIL_HOST", "EMAIL_HOST_USER", "EMAIL_HOST_PASSWORD",
-        "DEFAULT_FROM_EMAIL",
+        "REDIS_URL", "DEFAULT_FROM_EMAIL",
     ):
         required_env(_setting)
+    if os.getenv("EMAIL_BACKEND") == "backend.graph_email.EmailBackend":
+        for _setting in ("MICROSOFT_MAIL_TENANT_ID", "MICROSOFT_MAIL_CLIENT_ID", "MICROSOFT_MAIL_CLIENT_SECRET", "MICROSOFT_MAIL_MAILBOX"):
+            required_env(_setting)
+    else:
+        for _setting in ("EMAIL_HOST", "EMAIL_HOST_USER", "EMAIL_HOST_PASSWORD"):
+            required_env(_setting)
 
 SECRET_KEY = os.getenv("DJANGO_SECRET_KEY")
 if not SECRET_KEY:
@@ -281,6 +286,10 @@ EMAIL_HOST_USER = os.getenv("EMAIL_HOST_USER", "")
 EMAIL_HOST_PASSWORD = os.getenv("EMAIL_HOST_PASSWORD", "")
 DEFAULT_FROM_EMAIL = os.getenv("DEFAULT_FROM_EMAIL", EMAIL_HOST_USER)
 EMAIL_TIMEOUT = int(os.getenv("EMAIL_TIMEOUT", "10"))
+MICROSOFT_MAIL_TENANT_ID = os.getenv("MICROSOFT_MAIL_TENANT_ID", "")
+MICROSOFT_MAIL_CLIENT_ID = os.getenv("MICROSOFT_MAIL_CLIENT_ID", "")
+MICROSOFT_MAIL_CLIENT_SECRET = os.getenv("MICROSOFT_MAIL_CLIENT_SECRET", "")
+MICROSOFT_MAIL_MAILBOX = os.getenv("MICROSOFT_MAIL_MAILBOX", "")
 
 
 LANGUAGE_CODE = os.getenv("LANGUAGE_CODE", "es-co")

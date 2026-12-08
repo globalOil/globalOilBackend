@@ -14,7 +14,7 @@ from collections import defaultdict
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
-from etl_global_oil_domain import has_source_plate, norm, plate_code, split_machine_and_point
+from etl_global_oil_domain import has_source_plate, homologate_lubricant, norm, plate_code, split_machine_and_point
 from load_global_oil_via_api import Api
 
 
@@ -97,6 +97,10 @@ def unit(value):
 
 def sample_payload(row, point_id, atributos_tecnicos):
     lubricant = norm(row.get("LUBRICANTE"))
+    homologation = homologate_lubricant(lubricant)
+    manufacturer, reference = homologation if homologation and homologation[1] else ("", lubricant)
+    if manufacturer.casefold() == "desconocido":
+        manufacturer = ""
     equipment = norm(row.get("EQUIPO"))
     oil_service = number(row.get("PERIODO DE SERVICIO"))
     equipment_service = number(row.get("PERIODO DE SERVICIO EQUIPO"))
@@ -116,8 +120,8 @@ def sample_payload(row, point_id, atributos_tecnicos):
         # is retained separately below and rendered from the actual point.
         "equipo_placa": source_plate if equipment == "DESCONOCIDO" else None,
         "punto_muestreo": point_id,
-        "lubricante_nuevo": lubricant or None,
-        "referencia_marca": lubricant or None,
+        "lubricante_nuevo": reference or None,
+        "referencia_marca": reference or None,
         "periodo_servicio_aceite": oil_service,
         "unidad_periodo_aceite": unit(row.get("PERIODO DE SERVICIO UNIDAD")),
         "periodo_servicio_equipo": equipment_service,
@@ -125,6 +129,8 @@ def sample_payload(row, point_id, atributos_tecnicos):
         "observaciones": norm(row.get("Observacion")) or None,
         "atributos_tecnicos": atributos_tecnicos,
         "campos_adicionales": {
+            "fabricante": manufacturer or None,
+            "lubricante_origen": lubricant,
             # OA is namespaced by source workbook in the ETL because several
             # yearly exports reuse the same laboratory OA numbering.
             "oa_origen": str(row.get("OA") or "").strip(),

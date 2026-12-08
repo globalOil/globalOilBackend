@@ -953,7 +953,7 @@ def _matching_limit_fields(source, resultado=None, division=None, componente=Non
     return global_fields
 
 
-def _evaluate_sample_test_limits(prueba_muestra, result=None):
+def _evaluate_sample_test_limits(prueba_muestra, result=None, evaluation_cache=None):
     """
     Evalúa límites usando un contrato único para revisión e interpretación.
 
@@ -1001,7 +1001,14 @@ def _evaluate_sample_test_limits(prueba_muestra, result=None):
 
     fields = payload.get("fields") or []
     values = payload.get("values") or []
-    current_fields = _build_result_fields(prueba_muestra)
+    cache_key = (prueba_muestra.prueba_id, prueba_muestra.unidad_configurada)
+    if evaluation_cache is not None:
+        fields_cache = evaluation_cache.setdefault("fields", {})
+        if cache_key not in fields_cache:
+            fields_cache[cache_key] = _build_result_fields(prueba_muestra)
+        current_fields = fields_cache[cache_key]
+    else:
+        current_fields = _build_result_fields(prueba_muestra)
     field_map = {field.get("key"): field for field in fields if field.get("key")}
     current_field_map = {field.get("key"): field for field in current_fields if field.get("key")}
 
@@ -1020,9 +1027,19 @@ def _evaluate_sample_test_limits(prueba_muestra, result=None):
             current_fields[index] if index < len(current_fields) else {}
         )
 
-        resultado = PruebaResultado.objects.filter(pk=field.get("resultado_id")).first() if field.get("resultado_id") else None
-        division = PruebaResultadoDivision.objects.filter(pk=field.get("division_id")).first() if field.get("division_id") else None
-        componente = PruebaResultadoComponente.objects.filter(pk=field.get("componente_id")).first() if field.get("componente_id") else None
+        def get_structure(model, identifier):
+            if not identifier:
+                return None
+            if evaluation_cache is None:
+                return model.objects.filter(pk=identifier).first()
+            objects = evaluation_cache.setdefault("structure", {})
+            object_key = (model, identifier)
+            if object_key not in objects:
+                objects[object_key] = model.objects.filter(pk=identifier).first()
+            return objects[object_key]
+        resultado = get_structure(PruebaResultado, field.get("resultado_id"))
+        division = get_structure(PruebaResultadoDivision, field.get("division_id"))
+        componente = get_structure(PruebaResultadoComponente, field.get("componente_id"))
 
         entry = {
             "valor": value,
@@ -1091,8 +1108,8 @@ def _evaluate_sample_test_limits(prueba_muestra, result=None):
     return primary
 
 
-def _sync_sample_test_limit_evaluation(prueba_muestra, result=None):
-    evaluation = _evaluate_sample_test_limits(prueba_muestra, result)
+def _sync_sample_test_limit_evaluation(prueba_muestra, result=None, evaluation_cache=None):
+    evaluation = _evaluate_sample_test_limits(prueba_muestra, result, evaluation_cache=evaluation_cache)
     prueba_muestra.evaluacion_limite = evaluation
     prueba_muestra.estado_limite = evaluation.get("estado_label") or evaluation.get("estado")
     prueba_muestra.save(update_fields=["evaluacion_limite", "estado_limite"])
@@ -1408,7 +1425,8 @@ def _batch_review_payload(lote, include_test_details=True):
             _clear_interpretation_pending_review_after_review(muestra)
             interpretation = _get_interpretation_data(muestra)
         has_interpretation = bool(
-            interpretation.get("conclusion")
+            interpretation.get("guardada")
+            or interpretation.get("conclusion")
             or interpretation.get("comentarios_predefinidos")
             or interpretation.get("comentarios_manuales")
         )
@@ -1563,6 +1581,7 @@ class ResultadoViewSet(ActionPermissionMixin, viewsets.ModelViewSet):
         "excel_import": "resultados.importar",
         "review_batches": "revision.ver",
         "review_batch_detail": "revision.ver",
+        "review_sample_detail": "revision.ver",
         "result_history": "resultados.ver_historico",
         "correct_result": "revision.editar_estado",
         "mark_sample_test_reviewed": "revision.aprobar_resultados",
@@ -1571,6 +1590,9 @@ class ResultadoViewSet(ActionPermissionMixin, viewsets.ModelViewSet):
         "interpretation_sample": "interpretacion.ver",
         "interpretation_versions": "interpretacion.ver",
         "save_interpretation_sample": "interpretacion.guardar",
+        "prepare_batch_interpretations": "interpretacion.guardar",
+        "interpretation_excel_template": "interpretacion.ver",
+        "interpretation_excel_import": "interpretacion.guardar",
         "interpretation_trends": "interpretacion.ver_tendencias",
         "invalidate": "resultados.editar",
     }
@@ -1768,14 +1790,18 @@ class ResultadoViewSet(ActionPermissionMixin, viewsets.ModelViewSet):
         *,
         defer_rollups=False,
         compact_response=False,
+        sample_test=None,
+        prepared_fields=None,
+        evaluation_cache=None,
     ):
-        prueba_muestra = get_object_or_404(
+        prueba_muestra = sample_test or get_object_or_404(
             self._scope_sample_tests(PruebaMuestra.objects.select_related("muestra", "muestra__lote", "prueba")),
             pk=prueba_muestra_id,
         )
         if prueba_muestra.muestra.estado_operativo != "activa":
             raise ValidationError("No se pueden guardar resultados para una muestra invalidada.")
         values = request.data.get("values", [])
+        partial = request.data.get("permitir_resultados_parciales") is True
         observaciones = request.data.get("observaciones", "")
         fecha_medicion = request.data.get("fecha_medicion")
         equipo_prueba = request.data.get("equipo_prueba") or request.data.get("equipo_configurado")
@@ -1784,7 +1810,7 @@ class ResultadoViewSet(ActionPermissionMixin, viewsets.ModelViewSet):
         if not isinstance(values, list):
             return Response({"detail": "El campo values debe ser una lista."}, status=status.HTTP_400_BAD_REQUEST)
 
-        fields = _build_result_fields(prueba_muestra)
+        fields = prepared_fields if prepared_fields is not None else _build_result_fields(prueba_muestra)
         allowed_keys = {field["key"] for field in fields}
         field_by_key = {field["key"]: field for field in fields}
 
@@ -1799,6 +1825,10 @@ class ResultadoViewSet(ActionPermissionMixin, viewsets.ModelViewSet):
                 errors.append({"key": key, "message": "El campo no pertenece a la estructura de la prueba."})
                 continue
 
+            if value in [None, ""] and partial and estatus == "preliminar":
+                if str(item.get("observacion") or "").strip():
+                    errors.append({"key": key, "message": "Ingrese un valor o quite la observación de este campo."})
+                continue
             if value in [None, ""] and estatus == "preliminar":
                 errors.append({"key": key, "message": "El valor es obligatorio para confirmar."})
                 continue
@@ -1814,6 +1844,15 @@ class ResultadoViewSet(ActionPermissionMixin, viewsets.ModelViewSet):
                 "value_label": _display_value_for_field(field_by_key.get(key, {}), value),
                 "observacion": item.get("observacion") or "",
             })
+
+        if estatus == "preliminar":
+            present_keys = {item["key"] for item in clean_values if item["value"] not in [None, ""]}
+            if partial and not present_keys:
+                errors.append({"message": "Ingrese al menos un valor para confirmar el resultado."})
+            elif not partial:
+                for key in allowed_keys - present_keys:
+                    if not any(error.get("key") == key for error in errors):
+                        errors.append({"key": key, "message": "El valor es obligatorio para confirmar."})
 
         if errors:
             return Response({"detail": "Hay errores de validación.", "errors": errors}, status=status.HTTP_400_BAD_REQUEST)
@@ -1833,6 +1872,7 @@ class ResultadoViewSet(ActionPermissionMixin, viewsets.ModelViewSet):
             "mode": "dynamic_result_entry",
             "fields": fields,
             "values": clean_values,
+            "permitir_resultados_parciales": partial,
             "saved_at": timezone.now().isoformat(),
             "saved_by": request.user.pk,
         }
@@ -1916,7 +1956,7 @@ class ResultadoViewSet(ActionPermissionMixin, viewsets.ModelViewSet):
         prueba_muestra.valor = _compact_result_value(clean_values)
         prueba_muestra.observaciones = observaciones or prueba_muestra.observaciones
         prueba_muestra.save()
-        _sync_sample_test_limit_evaluation(prueba_muestra, result)
+        _sync_sample_test_limit_evaluation(prueba_muestra, result, evaluation_cache=evaluation_cache)
         if not defer_rollups:
             _sync_sample_completion_from_tests(prueba_muestra.muestra)
 
@@ -2031,6 +2071,29 @@ class ResultadoViewSet(ActionPermissionMixin, viewsets.ModelViewSet):
     @action(detail=False, methods=["get"])
     def entry_batch_detail(self, request, lote_id=None):
         lote_id = lote_id or request.query_params.get("lote")
+        if request.query_params.get("resumen") == "1":
+            lote = get_object_or_404(
+                self._scope_lotes(LoteMuestras.objects.select_related("cliente_empresa", "tipo_gestion").prefetch_related("muestras")),
+                pk=lote_id,
+            )
+            rows = self._scope_sample_tests(PruebaMuestra.objects).filter(
+                muestra__lote=lote, estado_asignacion="confirmada",
+            ).order_by("muestra_id", "prueba__nombre_variable").values(
+                "id", "muestra_id", "prueba_id", "prueba__nombre_variable", "prueba__acronimo",
+                "condicion_configurada", "estatus",
+            )
+            data = _serialize_entry_batch(lote)
+            data["sample_tests"] = [{
+                "id": row["id"], "muestra_id": row["muestra_id"],
+                "prueba": {"id": row["prueba_id"], "nombre_variable": row["prueba__nombre_variable"], "acronimo": row["prueba__acronimo"]},
+                "condicion_configurada": row["condicion_configurada"], "estatus": row["estatus"],
+            } for row in rows]
+            data["muestras"] = [{
+                "id": muestra.id, "tipo_muestra": muestra.tipo_muestra, "condicion": muestra.condicion,
+                "referencia_marca": muestra.referencia_marca, "equipo_placa": muestra.equipo_placa,
+                "fecha_toma": muestra.fecha_toma, "is_ingresado": muestra.is_ingresado,
+            } for muestra in lote.muestras.all()]
+            return Response(data)
         lote = get_object_or_404(
             self._scope_lotes(LoteMuestras.objects.select_related("cliente_empresa", "tipo_gestion").prefetch_related(
                 "muestras",
@@ -2152,7 +2215,20 @@ class ResultadoViewSet(ActionPermissionMixin, viewsets.ModelViewSet):
                 for field in _build_result_fields(sample_test)
                 if value_by_key.get(field.get("key")) in [None, ""]
             ]
-            if not result or (missing_fields and not allow_incomplete_historical):
+            orphan_observations = [
+                item.get("key") for item in stored_values
+                if isinstance(item, dict) and item.get("value") in [None, ""]
+                and str(item.get("observacion") or "").strip()
+            ]
+            if orphan_observations:
+                missing_fields = [
+                    field.get("label") or field.get("key")
+                    for field in _build_result_fields(sample_test)
+                    if field.get("key") in orphan_observations
+                ]
+            partial_allowed = payload.get("permitir_resultados_parciales") is True
+            has_value = any(value not in [None, ""] for value in value_by_key.values())
+            if not result or orphan_observations or (missing_fields and not allow_incomplete_historical and not (partial_allowed and has_value)):
                 incomplete.append({
                     "prueba_muestra": sample_test.id,
                     "muestra": str(sample_test.muestra_id),
@@ -2256,6 +2332,8 @@ class ResultadoViewSet(ActionPermissionMixin, viewsets.ModelViewSet):
         lists = wb.create_sheet("_LISTAS")
         lists.sheet_state = "hidden"
         validation_counter = 0
+        option_names = {}
+        field_cache = {}
 
         def safe_sheet_title(value, used):
             base = re.sub(r"[\\/*?:\[\]]", "_", str(value or "Muestra"))[:31] or "Muestra"
@@ -2268,7 +2346,7 @@ class ResultadoViewSet(ActionPermissionMixin, viewsets.ModelViewSet):
             used.add(title)
             return title
 
-        def add_option_validation(ws, cell, options):
+        def add_option_validation(ws, cell, options, validations, validation_rows):
             nonlocal validation_counter
             values = []
             for option in options or []:
@@ -2277,29 +2355,40 @@ class ResultadoViewSet(ActionPermissionMixin, viewsets.ModelViewSet):
                     values.append(value)
             if not values:
                 return
-            validation_counter += 1
-            column = validation_counter
-            for row_number, value in enumerate(values, start=1):
-                lists.cell(row_number, column, value)
-            name = f"opciones_{validation_counter}"
-            reference = f"'_LISTAS'!${get_column_letter(column)}$1:${get_column_letter(column)}${len(values)}"
-            defined_name = DefinedName(name, attr_text=reference)
-            try:
-                wb.defined_names.add(defined_name)
-            except AttributeError:
-                wb.defined_names.append(defined_name)
-            validation = DataValidation(type="list", formula1=name, allow_blank=True)
-            validation.error = "Seleccione un valor de la lista."
-            validation.errorTitle = "Valor no permitido"
-            validation.prompt = "Use una de las opciones configuradas para este campo."
-            validation.promptTitle = "Campo controlado"
-            validation.showErrorMessage = True
-            validation.showInputMessage = True
-            ws.add_data_validation(validation)
-            validation.add(cell)
+            options_key = tuple(values)
+            if options_key not in option_names:
+                validation_counter += 1
+                column = validation_counter
+                for row_number, value in enumerate(values, start=1):
+                    lists.cell(row_number, column, value)
+                name = f"opciones_{validation_counter}"
+                reference = f"'_LISTAS'!${get_column_letter(column)}$1:${get_column_letter(column)}${len(values)}"
+                defined_name = DefinedName(name, attr_text=reference)
+                try:
+                    wb.defined_names.add(defined_name)
+                except AttributeError:
+                    wb.defined_names.append(defined_name)
+                option_names[options_key] = name
+            name = option_names[options_key]
+            key = ("list", name)
+            if key not in validations:
+                validation = DataValidation(type="list", formula1=name, allow_blank=True)
+                validation.error = "Seleccione un valor de la lista."
+                validation.errorTitle = "Valor no permitido"
+                validation.prompt = "Use una de las opciones configuradas para este campo."
+                validation.promptTitle = "Campo controlado"
+                validation.showErrorMessage = True
+                validation.showInputMessage = True
+                ws.add_data_validation(validation)
+                validations[key] = validation
+            validation = validations[key]
+            validation_rows.setdefault(key, []).append(cell.row)
 
         def configure_sheet(ws, tests):
             ws.append(headers)
+            validations = {}
+            validation_rows = {}
+            row_number = 1
             for cell in ws[1]:
                 cell.font = Font(bold=True, color="FFFFFF")
                 cell.fill = PatternFill("solid", fgColor="222222")
@@ -2307,7 +2396,10 @@ class ResultadoViewSet(ActionPermissionMixin, viewsets.ModelViewSet):
                 cell.protection = Protection(locked=True)
 
             for st in tests:
-                for field in _build_result_fields(st):
+                cache_key = (st.prueba_id, st.unidad_configurada)
+                if cache_key not in field_cache:
+                    field_cache[cache_key] = _build_result_fields(st)
+                for field in field_cache[cache_key]:
                     options = field.get("opciones") or []
                     ws.append([
                         token,
@@ -2326,40 +2418,58 @@ class ResultadoViewSet(ActionPermissionMixin, viewsets.ModelViewSet):
                         field.get("tipo_dato") or "decimal",
                         " | ".join(str(option.get("label", option)) for option in options),
                     ])
-                    row_number = ws.max_row
+                    row_number += 1
                     value_cell = ws.cell(row_number, 12)
                     observation_cell = ws.cell(row_number, 13)
                     value_cell.protection = Protection(locked=field.get("requiere_valor") is False)
                     observation_cell.protection = Protection(locked=field.get("permite_observacion") is False)
 
                     if options:
-                        add_option_validation(ws, value_cell, options)
+                        add_option_validation(ws, value_cell, options, validations, validation_rows)
                     elif field.get("tipo_dato") in ["numerico", "decimal"]:
-                        validation = DataValidation(
+                        validation = validations.get("decimal")
+                        if validation is None:
+                            validation = DataValidation(
                             type="decimal",
                             operator="between",
                             formula1="-1E+100",
                             formula2="1E+100",
                             allow_blank=True,
                         )
-                        validation.error = "Ingrese un valor numérico válido."
-                        validation.errorTitle = "Formato incorrecto"
-                        validation.showErrorMessage = True
-                        ws.add_data_validation(validation)
-                        validation.add(value_cell)
+                            validation.error = "Ingrese un valor numérico válido."
+                            validation.errorTitle = "Formato incorrecto"
+                            validation.showErrorMessage = True
+                            ws.add_data_validation(validation)
+                            validations["decimal"] = validation
+                        validation_rows.setdefault("decimal", []).append(row_number)
                     elif field.get("tipo_dato") in ["entero", "integer"]:
-                        validation = DataValidation(
+                        validation = validations.get("integer")
+                        if validation is None:
+                            validation = DataValidation(
                             type="whole",
                             operator="between",
                             formula1="-1000000000000",
                             formula2="1000000000000",
                             allow_blank=True,
                         )
-                        validation.error = "Ingrese un número entero válido."
-                        validation.errorTitle = "Formato incorrecto"
-                        validation.showErrorMessage = True
-                        ws.add_data_validation(validation)
-                        validation.add(value_cell)
+                            validation.error = "Ingrese un número entero válido."
+                            validation.errorTitle = "Formato incorrecto"
+                            validation.showErrorMessage = True
+                            ws.add_data_validation(validation)
+                            validations["integer"] = validation
+                        validation_rows.setdefault("integer", []).append(row_number)
+
+            for key, rows in validation_rows.items():
+                runs = []
+                start = end = rows[0]
+                for row in rows[1:]:
+                    if row == end + 1:
+                        end = row
+                    else:
+                        runs.append(f"L{start}" if start == end else f"L{start}:L{end}")
+                        start = end = row
+                runs.append(f"L{start}" if start == end else f"L{start}:L{end}")
+                validations[key].sqref = " ".join(runs)
 
             ws.freeze_panes = "A2"
             ws.auto_filter.ref = f"A1:O{max(ws.max_row, 1)}"
@@ -2735,8 +2845,8 @@ class ResultadoViewSet(ActionPermissionMixin, viewsets.ModelViewSet):
 
     def _parse_result_excel(self, uploaded_file):
         max_bytes = 10 * 1024 * 1024
-        max_sheets = 20
-        max_rows = 5000
+        max_sheets = 500
+        max_rows = 25000
         if getattr(uploaded_file, "size", 0) > max_bytes:
             return [], [], Response({"detail": "El archivo Excel no puede superar 10 MB."}, status=status.HTTP_400_BAD_REQUEST)
         if not str(getattr(uploaded_file, "name", "")).lower().endswith(".xlsx"):
@@ -2781,8 +2891,10 @@ class ResultadoViewSet(ActionPermissionMixin, viewsets.ModelViewSet):
         ignored_sheets = {"Metadata", "_LISTAS", "Instrucciones"}
         data_sheets = [ws for ws in wb.worksheets if ws.title not in ignored_sheets and ws.sheet_state == "visible"]
         worksheet_rows = {ws.title: worksheet_max_row(ws) for ws in wb.worksheets}
-        if len(wb.worksheets) > max_sheets or any(worksheet_rows[ws.title] > max_rows + 1 for ws in data_sheets):
-            return [], [], Response({"detail": "La plantilla excede el máximo de 20 hojas o 5.000 filas por hoja."}, status=status.HTTP_400_BAD_REQUEST)
+        if len(data_sheets) > max_sheets or sum(max(worksheet_rows[ws.title] - 1, 0) for ws in data_sheets) > max_rows:
+            return [], [], Response({"detail": "La plantilla admite hasta 500 hojas de resultados y 25.000 filas en total."}, status=status.HTTP_400_BAD_REQUEST)
+        if len(wb.worksheets) > max_sheets + len(ignored_sheets):
+            return [], [], Response({"detail": "El archivo contiene demasiadas hojas."}, status=status.HTTP_400_BAD_REQUEST)
         if not data_sheets:
             return [], [], Response(
                 {"detail": "El archivo no contiene hojas de resultados válidas."},
@@ -2809,19 +2921,44 @@ class ResultadoViewSet(ActionPermissionMixin, viewsets.ModelViewSet):
         field_cache = {}
         seen_fields = set()
 
+        # Read once and fetch all permitted assignments in bulk. Reopening the
+        # query for every test made large workbooks take minutes to validate.
+        sheet_rows = []
+        test_ids = set()
+        actual_rows = 0
         for ws in data_sheets:
-            headers = [cell.value for cell in ws[1]]
+            iterator = ws.iter_rows(values_only=True)
+            headers = list(next(iterator, ()))
+            rows = []
+            id_index = headers.index("PruebaMuestraID") if "PruebaMuestraID" in headers else None
+            value_index = headers.index("Valor") if "Valor" in headers else None
+            for row_number, cells in enumerate(iterator, start=2):
+                actual_rows += 1
+                if actual_rows > max_rows:
+                    return [], [], Response({"detail": "La plantilla admite hasta 25.000 filas en total."}, status=status.HTTP_400_BAD_REQUEST)
+                rows.append((row_number, cells))
+                if id_index is not None and value_index is not None and len(cells) > max(id_index, value_index) and cells[value_index] not in [None, ""]:
+                    try:
+                        test_ids.add(int(cells[id_index]))
+                    except (TypeError, ValueError, OverflowError):
+                        pass
+            sheet_rows.append((ws.title, headers, rows))
+        if test_ids:
+            tests = self._scope_sample_tests(PruebaMuestra.objects.select_related("muestra", "muestra__lote", "prueba"))
+            test_cache = {str(test.pk): test for test in tests.filter(pk__in=test_ids, estado_asignacion="confirmada")}
+
+        for sheet_title, headers, rows in sheet_rows:
             missing = [name for name in required if name not in headers]
             if missing:
                 errors.append({
-                    "sheet": ws.title,
+                    "sheet": sheet_title,
                     "row": 1,
                     "message": f"Faltan columnas requeridas: {', '.join(missing)}.",
                 })
                 continue
 
             index = {name: headers.index(name) for name in headers if name}
-            for row_number, cells in enumerate(ws.iter_rows(min_row=2, values_only=True), start=2):
+            for row_number, cells in rows:
                 def cell_value(name, default=None):
                     position = index.get(name)
                     return cells[position] if position is not None and position < len(cells) else default
@@ -2836,53 +2973,45 @@ class ResultadoViewSet(ActionPermissionMixin, viewsets.ModelViewSet):
                 if value in [None, ""]:
                     continue
                 if metadata_token and str(row_token) != str(metadata_token):
-                    errors.append({"sheet": ws.title, "row": row_number, "message": "El token de la fila fue alterado."})
+                    errors.append({"sheet": sheet_title, "row": row_number, "message": "El token de la fila fue alterado."})
                     continue
 
-                if prueba_muestra_id not in test_cache:
-                    try:
-                        test_cache[prueba_muestra_id] = self._scope_sample_tests(
-                            PruebaMuestra.objects.select_related("muestra", "muestra__lote", "prueba")
-                            .prefetch_related("prueba__resultados__divisiones__componentes")
-                        ).get(pk=prueba_muestra_id, estado_asignacion="confirmada")
-                    except (PruebaMuestra.DoesNotExist, TypeError, ValueError):
-                        test_cache[prueba_muestra_id] = None
-
-                prueba_muestra = test_cache.get(prueba_muestra_id)
+                prueba_muestra = test_cache.get(str(prueba_muestra_id))
                 if not prueba_muestra:
-                    errors.append({"sheet": ws.title, "row": row_number, "message": "La prueba asignada no existe o no está confirmada."})
+                    errors.append({"sheet": sheet_title, "row": row_number, "message": "La prueba asignada no existe o no está confirmada."})
                     continue
                 if str(prueba_muestra.muestra.lote_id) != str(lote_id):
-                    errors.append({"sheet": ws.title, "row": row_number, "message": "La muestra no pertenece al lote indicado."})
+                    errors.append({"sheet": sheet_title, "row": row_number, "message": "La muestra no pertenece al lote indicado."})
                     continue
                 if str(prueba_muestra.muestra_id) != str(sample_id):
-                    errors.append({"sheet": ws.title, "row": row_number, "message": "La fila no corresponde a la muestra indicada."})
+                    errors.append({"sheet": sheet_title, "row": row_number, "message": "La fila no corresponde a la muestra indicada."})
                     continue
 
-                if prueba_muestra_id not in field_cache:
-                    field_cache[prueba_muestra_id] = {field["key"]: field for field in _build_result_fields(prueba_muestra)}
-                field = field_cache[prueba_muestra_id].get(field_key)
+                cache_key = (prueba_muestra.prueba_id, prueba_muestra.unidad_configurada)
+                if cache_key not in field_cache:
+                    field_cache[cache_key] = {field["key"]: field for field in _build_result_fields(prueba_muestra)}
+                field = field_cache[cache_key].get(field_key)
                 if not field:
-                    errors.append({"sheet": ws.title, "row": row_number, "message": "El campo no pertenece a la estructura actual de la prueba."})
+                    errors.append({"sheet": sheet_title, "row": row_number, "message": "El campo no pertenece a la estructura actual de la prueba."})
                     continue
 
                 validation_message = _validate_result_value(field, value)
                 if validation_message:
-                    errors.append({"sheet": ws.title, "row": row_number, "message": validation_message})
+                    errors.append({"sheet": sheet_title, "row": row_number, "message": validation_message})
                     continue
 
                 value = _normalize_imported_result_value(field, value)
 
-                field_identity = (prueba_muestra_id, field_key)
+                field_identity = (prueba_muestra.pk, field_key)
                 if field_identity in seen_fields:
-                    errors.append({"sheet": ws.title, "row": row_number, "message": "El campo está repetido en el archivo."})
+                    errors.append({"sheet": sheet_title, "row": row_number, "message": "El campo está repetido en el archivo."})
                     continue
                 seen_fields.add(field_identity)
 
                 valid_rows.append({
-                    "sheet": ws.title,
+                    "sheet": sheet_title,
                     "row": row_number,
-                    "prueba_muestra": prueba_muestra_id,
+                    "prueba_muestra": prueba_muestra.pk,
                     "field_key": field_key,
                     "value": value,
                     "observacion": observation or "",
@@ -2944,11 +3073,17 @@ class ResultadoViewSet(ActionPermissionMixin, viewsets.ModelViewSet):
         with transaction.atomic():
             affected_samples = {}
             affected_batches = {}
+            assignments = {
+                item.pk: item for item in self._scope_sample_tests(
+                    PruebaMuestra.objects.select_related("muestra", "muestra__lote", "prueba").prefetch_related("resultados")
+                ).filter(pk__in=grouped, estado_asignacion="confirmada")
+            }
+            if len(assignments) != len(grouped):
+                return Response({"detail": "Una prueba ya no está disponible o no está confirmada."}, status=status.HTTP_400_BAD_REQUEST)
+            fields_by_test = {}
+            evaluation_cache = {"fields": fields_by_test}
             for prueba_muestra_id, imported_values in grouped.items():
-                prueba_muestra = PruebaMuestra.objects.select_related(
-                    "muestra",
-                    "muestra__lote",
-                ).get(pk=prueba_muestra_id)
+                prueba_muestra = assignments[prueba_muestra_id]
                 affected_samples[prueba_muestra.muestra_id] = prueba_muestra.muestra
                 if prueba_muestra.muestra.lote_id:
                     affected_batches[prueba_muestra.muestra.lote_id] = prueba_muestra.muestra.lote
@@ -2968,13 +3103,20 @@ class ResultadoViewSet(ActionPermissionMixin, viewsets.ModelViewSet):
                     "values": list(merged_values.values()),
                     "observaciones": current_result.observaciones if current_result else "",
                     "motivo_cambio": "Carga masiva desde plantilla Excel",
+                    "permitir_resultados_parciales": current_payload.get("permitir_resultados_parciales") is True if isinstance(current_payload, dict) else False,
                 }, user=request.user)
+                field_key = (prueba_muestra.prueba_id, prueba_muestra.unidad_configurada)
+                if field_key not in fields_by_test:
+                    fields_by_test[field_key] = _build_result_fields(prueba_muestra)
                 save_response = self._save_result_payload(
                     proxy_request,
                     prueba_muestra_id,
                     "pendiente",
                     defer_rollups=True,
                     compact_response=True,
+                    sample_test=prueba_muestra,
+                    prepared_fields=fields_by_test[field_key],
+                    evaluation_cache=evaluation_cache,
                 )
                 if save_response.status_code >= 400:
                     transaction.set_rollback(True)
@@ -3023,7 +3165,13 @@ class ResultadoViewSet(ActionPermissionMixin, viewsets.ModelViewSet):
             self._scope_lotes(LoteMuestras.objects.select_related("cliente_empresa", "tipo_gestion").prefetch_related("muestras")),
             pk=lote_id,
         )
-        return Response(_batch_review_payload(lote))
+        return Response(_batch_review_payload(lote, include_test_details=request.query_params.get("resumen") != "1"))
+
+    @action(detail=False, methods=["get"])
+    def review_sample_detail(self, request, lote_id=None, muestra_id=None):
+        lote = get_object_or_404(self._scope_lotes(LoteMuestras.objects.all()), pk=lote_id)
+        get_object_or_404(self._scope_samples(Muestra.objects.filter(lote=lote)), pk=muestra_id)
+        return Response({"muestra": muestra_id, "sample_tests": _sample_tests_for_lote(lote, muestra_id)})
 
     @action(detail=False, methods=["get"])
     def result_history(self, request, resultado_id=None):
@@ -3451,6 +3599,188 @@ class ResultadoViewSet(ActionPermissionMixin, viewsets.ModelViewSet):
         versions = VersionInterpretacion.objects.filter(muestra=muestra).select_related("creado_por")
         return Response(VersionInterpretacionSerializer(versions, many=True).data)
 
+    @action(detail=False, methods=["get"])
+    def interpretation_excel_template(self, request, lote_id=None):
+        denied = self._global_interpretation_only()
+        if denied:
+            return denied
+        from openpyxl import Workbook
+        from openpyxl.styles import Alignment, Font, PatternFill
+        lote = get_object_or_404(self._scope_lotes(LoteMuestras.objects.all()), pk=lote_id)
+        workbook = Workbook()
+        sheet = workbook.active
+        sheet.title = "Interpretaciones"
+        sheet.append(["muestra", "comentarios", "conclusion", "resultados_referencia", "revision_muestra"])
+        for cell in sheet[1]:
+            cell.font = Font(bold=True, color="FFFFFF")
+            cell.fill = PatternFill("solid", fgColor="B91C1C")
+        samples = list(self._scope_samples(Muestra.objects.filter(lote=lote, estado_operativo="activa")).order_by("id"))
+        sample_ids = {sample.pk for sample in samples}
+        results_by_sample = defaultdict(list)
+        details_sheet = workbook.create_sheet("Resultados")
+        details_sheet.append(["muestra", "prueba", "campo", "valor", "unidad", "estado_prueba", "limite_resumen_prueba", "revision_prueba"])
+        for cell in details_sheet[1]:
+            cell.font = Font(bold=True, color="FFFFFF")
+            cell.fill = PatternFill("solid", fgColor="B91C1C")
+        for test in _sample_tests_for_lote(lote, include_test_structure=False):
+            if test["muestra"] not in sample_ids:
+                continue
+            name = test["prueba"].get("nombre_variable") or test["prueba"].get("acronimo") or "Prueba"
+            payload = (test.get("resultado") or {}).get("payload") or {}
+            entries = [entry for entry in _flatten_payload_values(payload) if entry.get("value") not in (None, "")]
+            status_label = "Invalidada" if test.get("resultado_invalidado") else "Revisada" if test.get("is_revisada") else "Pendiente de revisión"
+            if not entries:
+                details_sheet.append([str(test["muestra"]), name, "", "Sin resultado", "", test.get("estado_tecnico_label") or "", test.get("limite_resumen") or "", status_label])
+                results_by_sample[test["muestra"]].append(f"{name}: sin resultado ({status_label})")
+                continue
+            for entry in entries:
+                value = entry.get("value_label") if entry.get("value_label") not in (None, "") else entry.get("value")
+                label = entry.get("label") or "Resultado"
+                unit = entry.get("unidad") or test.get("unidad") or ""
+                details_sheet.append([str(test["muestra"]), name, label, str(value), unit, test.get("estado_tecnico_label") or "", test.get("limite_resumen") or "", status_label])
+                results_by_sample[test["muestra"]].append(f"{name} · {label}: {value} {unit}".strip())
+        for muestra in samples:
+            results = "\n".join(results_by_sample.get(muestra.pk, [])) or "Sin resultados registrados"
+            sheet.append([str(muestra.pk), None, None, results[:32767], "Revisada" if muestra.is_revisado else "Pendiente de revisión"])
+            sheet.cell(sheet.max_row, 4).alignment = Alignment(wrap_text=True, vertical="top")
+        # Treat all exported text as text, including user-entered values that
+        # begin with '='; the workbook must never execute spreadsheet formulas.
+        for result_sheet in (sheet, details_sheet):
+            for row in result_sheet.iter_rows(min_row=2):
+                for cell in row:
+                    if isinstance(cell.value, str):
+                        cell.data_type = "s"
+        sheet.freeze_panes = "B2"
+        sheet.column_dimensions["A"].width = 24
+        sheet.column_dimensions["B"].width = 65
+        sheet.column_dimensions["C"].width = 65
+        sheet.column_dimensions["D"].width = 80
+        sheet.column_dimensions["E"].width = 24
+        details_sheet.freeze_panes = "A2"
+        details_sheet.auto_filter.ref = details_sheet.dimensions
+        for column, width in (("A", 24), ("B", 32), ("C", 28), ("D", 22), ("E", 16), ("F", 24), ("G", 38), ("H", 24)):
+            details_sheet.column_dimensions[column].width = width
+        instructions = workbook.create_sheet("Instrucciones")
+        for line in (
+            "Diligencie comentarios y/o conclusión en las filas de las muestras revisadas.",
+            "La columna resultados_referencia resume los análisis; la hoja Resultados contiene el detalle por prueba y campo para consulta o análisis externo.",
+            "Los resultados y estados son solo informativos: la importación únicamente actualiza comentarios y conclusión.",
+            "Deje una celda vacía para conservar el contenido existente de ese campo.",
+            "Los comentarios escritos reemplazan los comentarios manuales anteriores; los predefinidos y las gráficas se conservan.",
+            "Borre las filas que no desea modificar. No cambie la columna muestra ni los encabezados.",
+            "La importación valida todo el archivo y guarda una nueva versión por muestra.",
+        ):
+            instructions.append([line])
+        instructions.column_dimensions["A"].width = 110
+        output = BytesIO()
+        workbook.save(output)
+        response = HttpResponse(output.getvalue(), content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+        response["Content-Disposition"] = f'attachment; filename="interpretaciones_{lote.pk}.xlsx"'
+        return response
+
+    @action(detail=False, methods=["post"])
+    def interpretation_excel_import(self, request, lote_id=None):
+        denied = self._global_interpretation_only()
+        if denied:
+            return denied
+        from openpyxl import load_workbook
+        lote = get_object_or_404(self._scope_lotes(LoteMuestras.objects.all()), pk=lote_id)
+        uploaded = request.FILES.get("file")
+        if not uploaded or not uploaded.name.lower().endswith(".xlsx") or uploaded.size > 10 * 1024 * 1024:
+            return Response({"detail": "Seleccione un archivo .xlsx de hasta 10 MB."}, status=400)
+        try:
+            workbook = load_workbook(uploaded, read_only=True, data_only=False)
+            sheet = workbook["Interpretaciones"]
+            rows = sheet.iter_rows()
+            headers = next(rows)
+            if [str(cell.value or "").strip().lower() for cell in headers[:3]] != ["muestra", "comentarios", "conclusion"]:
+                return Response({"detail": "Los encabezados deben ser muestra, comentarios y conclusion."}, status=400)
+            changes = []
+            seen = set()
+            errors = []
+            for row_number, cells in enumerate(rows, 2):
+                if row_number > 5001:
+                    errors.append("El archivo supera las 5000 filas.")
+                    break
+                cells = list(cells[:3])
+                if any(cell.data_type == "f" for cell in cells):
+                    errors.append(f"Fila {row_number}: no se aceptan fórmulas.")
+                    continue
+                values = [str(cell.value if cell.value is not None else "").strip() for cell in cells]
+                values += [""] * (3 - len(values))
+                sample_id, comment, conclusion = values
+                if not comment and not conclusion:
+                    continue
+                if not sample_id or sample_id in seen:
+                    errors.append(f"Fila {row_number}: muestra vacía o repetida.")
+                    continue
+                if len(conclusion) > 1500:
+                    errors.append(f"Fila {row_number}: la conclusión supera 1500 caracteres.")
+                    continue
+                seen.add(sample_id)
+                changes.append((row_number, sample_id, comment, conclusion))
+            workbook.close()
+        except Exception:
+            return Response({"detail": "No se pudo leer la hoja Interpretaciones del archivo."}, status=400)
+        if errors or not changes:
+            return Response({"detail": "Revise el archivo antes de importar.", "errores": errors or ["No hay comentarios ni conclusiones para importar."]}, status=400)
+        with transaction.atomic():
+            samples = {str(sample.pk): sample for sample in self._scope_samples(Muestra.objects.filter(lote=lote, estado_operativo="activa", pk__in=seen)).select_for_update()}
+            for row_number, sample_id, comment, conclusion in changes:
+                sample = samples.get(sample_id)
+                if not sample:
+                    errors.append(f"Fila {row_number}: la muestra no existe o no pertenece al lote.")
+                elif not sample.is_revisado or Resultado.objects.filter(prueba_muestra__muestra=sample, estatus="rechazado").exists():
+                    errors.append(f"Fila {row_number}: la muestra debe estar revisada y sin resultados invalidados.")
+            if errors:
+                return Response({"detail": "No se guardaron cambios. Revise las filas indicadas.", "errores": errors}, status=400)
+            for row_number, sample_id, comment, conclusion in changes:
+                previous = _get_interpretation_data(samples[sample_id])
+                payload = {
+                    "conclusion": conclusion or previous.get("conclusion") or "",
+                    "comentarios_predefinidos": previous.get("comentarios_predefinidos") or [],
+                    "comentarios_manuales": [comment] if comment else previous.get("comentarios_manuales") or [],
+                    "graficas_activas": previous.get("graficas_activas", False),
+                    "graficas_seleccionadas": previous.get("graficas_seleccionadas") or [],
+                    "motivo": "Carga masiva de interpretaciones",
+                }
+                result = self.save_interpretation_sample(SimpleNamespace(data=payload, user=request.user), muestra_id=sample_id)
+                if result.status_code >= 400:
+                    transaction.set_rollback(True)
+                    return Response({"detail": f"No se guardaron cambios. Fila {row_number}: {result.data.get('detail', 'No se pudo guardar.')}", "errores": []}, status=400)
+        return Response({"detail": f"Se guardaron {len(changes)} interpretaciones.", "actualizadas": len(changes)})
+
+    @action(detail=False, methods=["post"])
+    def prepare_batch_interpretations(self, request, lote_id=None):
+        denied = self._global_interpretation_only()
+        if denied:
+            return denied
+        lote = get_object_or_404(self._scope_lotes(LoteMuestras.objects.all()), pk=lote_id)
+        with transaction.atomic():
+            samples = list(self._scope_samples(Muestra.objects.filter(lote=lote, estado_operativo="activa")).select_for_update().order_by("id"))
+            rejected = set(Resultado.objects.filter(prueba_muestra__muestra__in=samples, estatus="rechazado").values_list("prueba_muestra__muestra_id", flat=True))
+            saved = []
+            skipped = []
+            for sample in samples:
+                previous = _get_interpretation_data(sample)
+                has_content = bool(previous.get("guardada") or previous.get("conclusion") or previous.get("comentario_proveedor") or previous.get("comentarios_predefinidos") or previous.get("comentarios_manuales") or previous.get("graficas_activas") or previous.get("graficas_seleccionadas"))
+                if has_content or not sample.is_revisado or sample.pk in rejected:
+                    skipped.append(sample.pk)
+                    continue
+                evaluations = PruebaMuestra.objects.filter(muestra=sample, estado_asignacion="confirmada").values_list("evaluacion_limite", flat=True)
+                comments = _build_predefined_comments([{"evaluacion_limite": evaluation or {}} for evaluation in evaluations])
+                payload = {
+                    "conclusion": "", "comentarios_predefinidos": comments, "comentarios_manuales": [],
+                    "graficas_activas": False, "graficas_seleccionadas": [],
+                    "motivo": "Preparación de interpretaciones pendientes del lote",
+                }
+                response = self.save_interpretation_sample(SimpleNamespace(data=payload, user=request.user), muestra_id=sample.pk)
+                if response.status_code >= 400:
+                    transaction.set_rollback(True)
+                    return Response({"detail": f"No se guardaron cambios. {sample.pk}: {response.data.get('detail', 'No se pudo guardar.')}"}, status=400)
+                saved.append(sample.pk)
+        return Response({"detail": f"Se guardaron {len(saved)} interpretaciones.", "guardadas": len(saved), "muestras_guardadas": saved, "omitidas": len(skipped)})
+
     @action(detail=False, methods=["patch", "post"])
     def save_interpretation_sample(self, request, muestra_id=None):
         denied = self._global_interpretation_only()
@@ -3479,6 +3809,7 @@ class ResultadoViewSet(ActionPermissionMixin, viewsets.ModelViewSet):
             muestra = Muestra.objects.select_for_update().get(pk=muestra.pk)
             previous_interpretation = json.loads(json.dumps(_get_interpretation_data(muestra), default=str))
             data = {
+                "guardada": True,
                 "conclusion": request.data.get("conclusion") or "",
                 "comentarios_predefinidos": request.data.get("comentarios_predefinidos") or [],
                 "comentarios_predefinidos_configurados": True,

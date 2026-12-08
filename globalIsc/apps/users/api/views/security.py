@@ -324,7 +324,8 @@ class UserInvitationViewSet(GlobalOrPermissionMixin, viewsets.ModelViewSet):
             )
         except ValueError as exc:
             return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
-        audit_user_action(request, "users.invite", empresa=empresa, detail=f"Invitacion enviada a {invitation.email}", metadata={"invitation_id": invitation.id})
+        delivery_status = (invitation.metadata or {}).get("email_delivery", {}).get("status")
+        audit_user_action(request, "users.invite", empresa=empresa, detail=f"Invitacion creada para {invitation.email}; correo: {delivery_status or 'desconocido'}", metadata={"invitation_id": invitation.id, "email_delivery": delivery_status})
         return Response(UserInvitationSerializer(invitation).data, status=status.HTTP_201_CREATED)
 
     @action(detail=True, methods=["post"], url_path="resend")

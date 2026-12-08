@@ -552,11 +552,15 @@ class LoteMuestrasCreateSerializer(serializers.ModelSerializer):
             fabricante = (campos.get('fabricante') or '').strip() or 'Sin fabricante'
             referencia = (muestra_data.get('referencia_marca') or nuevo or '').strip()
             if referencia:
-                catalogo, _ = Lubricante.objects.get_or_create(
-                    fabricante=fabricante,
-                    referencia=referencia,
-                    defaults={'nombre': f'{fabricante} {referencia}'},
-                )
+                catalogo = Lubricante.objects.filter(fabricante__iexact=fabricante, referencia__iexact=referencia).order_by('id').first()
+                if not catalogo:
+                    existing = Lubricante.objects.filter(fabricante__iexact=fabricante).order_by('id').first()
+                    fabricante = existing.fabricante if existing else fabricante
+                    catalogo, _ = Lubricante.objects.get_or_create(
+                        fabricante=fabricante,
+                        referencia=referencia,
+                        defaults={'nombre': f'{fabricante} {referencia}'},
+                    )
         if catalogo:
             muestra_data['referencia_marca'] = catalogo.referencia or catalogo.nombre
             campos = muestra_data.get('campos_adicionales') or {}

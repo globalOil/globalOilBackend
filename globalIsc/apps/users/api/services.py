@@ -6,6 +6,7 @@ from django.conf import settings
 from django.core.mail import send_mail
 from django.db import transaction
 from django.utils import timezone
+from backend.email_templates import brand_name, transactional_email_html
 
 from apps.users.api.models.index import (
     SecurityPermission,
@@ -604,15 +605,16 @@ def deliver_invitation_email(invitation):
 
 def send_invitation_email(invitation):
     invite_url = f"{settings.FRONTEND_URL}users/confirmUser?token={invitation.token}&invite=1"
-    subject = "Invitación a DATAIA Oil Lab"
+    subject = f"Invitación a {brand_name()}"
     role_name = getattr(invitation.role, "name", "usuario")
     message = (
         f"Hola,\n\n"
-        f"Has sido invitado como {role_name} a DATAIA Oil Lab para la empresa {invitation.empresa.nombre}.\n"
+        f"Has sido invitado como {role_name} a {brand_name()} para la empresa {invitation.empresa.nombre}.\n"
         f"Completa tu cuenta en el siguiente enlace:\n{invite_url}\n\n"
         f"Este enlace expira el {invitation.expires_at:%d/%m/%Y %H:%M}.\n"
     )
-    return send_mail(subject, message, settings.DEFAULT_FROM_EMAIL, [invitation.email], fail_silently=False)
+    return send_mail(subject, message, settings.DEFAULT_FROM_EMAIL, [invitation.email], fail_silently=False,
+                     html_message=transactional_email_html(subject, message, invite_url, "Activar cuenta"))
 
 
 @transaction.atomic
@@ -688,13 +690,14 @@ def accept_invitation(token, first_name, last_name, password="", phone="", avata
 
 
 def send_welcome_email(user):
-    subject = "Cuenta DATAIA Oil Lab activada"
+    subject = f"Cuenta {brand_name()} activada"
     message = (
         f"Hola {user.get_full_name() or user.email},\n\n"
-        f"Tu cuenta de DATAIA Oil Lab fue activada correctamente.\n"
+        f"Tu cuenta de {brand_name()} fue activada correctamente.\n"
         f"Puedes ingresar desde {settings.FRONTEND_URL}users/login\n"
     )
-    send_mail(subject, message, settings.DEFAULT_FROM_EMAIL, [user.email], fail_silently=False)
+    send_mail(subject, message, settings.DEFAULT_FROM_EMAIL, [user.email], fail_silently=False,
+              html_message=transactional_email_html(subject, message, f"{settings.FRONTEND_URL}users/login", "Ingresar"))
 
 
 def generate_temp_password():

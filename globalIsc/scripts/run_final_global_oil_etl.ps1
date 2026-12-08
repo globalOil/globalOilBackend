@@ -158,6 +158,7 @@ try {
         Invoke-EtlPython scripts\load_technical_catalogs_via_api.py @common
         Invoke-EtlPython scripts\load_compound_tests_via_api.py --base-url $BaseUrl
         Invoke-EtlPython scripts\load_physical_tests_via_api.py --base-url $BaseUrl
+        Invoke-EtlPython scripts\load_measurement_units_via_api.py --base-url $BaseUrl
         Invoke-EtlPython scripts\configure_iso4406_limits_via_api.py @common
         Invoke-EtlPython scripts\configure_element_limits_via_api.py @common
         Invoke-EtlPython scripts\configure_degradation_limits_via_api.py @common
@@ -202,6 +203,7 @@ try {
     Invoke-EtlPython scripts\ensure_historical_management_types_via_api.py --base-url $BaseUrl --email $Email --password $Password
     Invoke-EtlPython scripts\load_compound_tests_via_api.py --base-url $BaseUrl @auth
     Invoke-EtlPython scripts\load_physical_tests_via_api.py --base-url $BaseUrl @auth
+    Invoke-EtlPython scripts\load_measurement_units_via_api.py --base-url $BaseUrl @auth
     Invoke-EtlPython scripts\configure_iso4406_limits_via_api.py @common @auth
     Invoke-EtlPython scripts\configure_element_limits_via_api.py @common @auth
     Invoke-EtlPython scripts\configure_degradation_limits_via_api.py @common @auth

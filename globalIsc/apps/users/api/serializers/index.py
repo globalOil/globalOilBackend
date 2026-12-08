@@ -21,6 +21,7 @@ from datetime import datetime, timedelta
 from django.conf import settings
 from rest_framework import serializers
 from django.core.mail import send_mail
+from backend.email_templates import transactional_email_html
 from rest_framework import serializers
 from django.contrib.auth import get_user_model
 
@@ -289,7 +290,8 @@ Solicitaste restablecer tu contraseña. Abre este enlace:
 El enlace expirará en {settings.PASSWORD_RESET_TOKEN_EXPIRY_HOURS} horas.
 Si no lo solicitaste, ignora este correo.
 """
-        send_mail(subject, message, settings.DEFAULT_FROM_EMAIL, [user.email], fail_silently=False)
+        send_mail(subject, message, settings.DEFAULT_FROM_EMAIL, [user.email], fail_silently=False,
+                  html_message=transactional_email_html(subject, message, reset_url, "Restablecer contraseña"))
         logger.info("Correo de recuperación solicitado para el usuario %s", user.pk)
 class PasswordResetConfirmSerializer(serializers.Serializer):
     token = serializers.CharField()

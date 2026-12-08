@@ -231,6 +231,21 @@ class ReportEmailTests(TestCase):
             self.assertEqual(response.status_code, 201, response.data)
             self.assertEqual(response.data["version"], expected_version)
 
+    def test_report_can_be_generated_with_saved_empty_interpretation(self):
+        self.user.is_superuser = True
+        self.user.is_active = True
+        self.user.save(update_fields=["is_superuser", "is_active"])
+        self.sample.is_revisado = True
+        self.sample.campos_adicionales = {"interpretacion": {"guardada": True, "conclusion": "", "comentarios_manuales": []}}
+        self.sample.save(update_fields=["is_revisado", "campos_adicionales"])
+        request = APIRequestFactory().post(
+            "/api/lubrication/reports/generate-from-interpretation/",
+            {"muestra": self.sample.id}, format="json",
+        )
+        force_authenticate(request, user=self.user)
+        response = ReporteViewSet.as_view({"post": "generate_from_interpretation"})(request)
+        self.assertEqual(response.status_code, 201, response.data)
+
     def test_generate_batch_from_interpretation_creates_one_report_per_sample(self):
         self.user.is_superuser = True
         self.user.is_active = True
@@ -284,6 +299,166 @@ class ReportEmailTests(TestCase):
         self.assertEqual(response.data["generated"], 9)
         self.assertEqual(Reporte.objects.filter(lote=self.batch).count(), 10)
         self.assertEqual(len({report["consecutivo"] for report in response.data["reports"]}), 9)
+
+    def test_generate_selection_ignores_unselected_unreviewed_sample(self):
+        self.user.is_superuser = True
+        self.user.save(update_fields=["is_superuser"])
+        self.sample.is_revisado = True
+        self.sample.campos_adicionales = {"interpretacion": {"guardada": True}}
+        self.sample.save(update_fields=["is_revisado", "campos_adicionales"])
+        other = Muestra.objects.create(id="M20269888", lote=self.batch, fecha_toma=timezone.now(), usuario_registro=self.user)
+        request = APIRequestFactory().post(
+            "/api/lubrication/reports/generate-batch-from-interpretation/",
+            {"lote": self.batch.id, "muestras": [self.sample.id]}, format="json",
+        )
+        force_authenticate(request, user=self.user)
+        response = ReporteViewSet.as_view({"post": "generate_batch_from_interpretation"})(request)
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertEqual([item["muestra"] for item in response.data["reports"]], [self.sample.id])
+        self.assertFalse(Reporte.objects.filter(muestra=other).exists())
+
+    def test_generate_selection_rejects_unknown_sample_without_creating_reports(self):
+        self.user.is_superuser = True
+        self.user.save(update_fields=["is_superuser"])
+        request = APIRequestFactory().post(
+            "/api/lubrication/reports/generate-batch-from-interpretation/",
+            {"lote": self.batch.id, "muestras": [self.sample.id, "NO-EXISTE"]}, format="json",
+        )
+        force_authenticate(request, user=self.user)
+        response = ReporteViewSet.as_view({"post": "generate_batch_from_interpretation"})(request)
+        self.assertEqual(response.status_code, 400, response.data)
+        self.assertEqual(Reporte.objects.filter(lote=self.batch).count(), 1)
+
+    def test_bulk_approval_then_publication(self):
+        self.user.is_superuser = True
+        self.user.save(update_fields=["is_superuser"])
+        factory = APIRequestFactory()
+        for action in ("bulk_approve", "bulk_publish"):
+            request = factory.post("/", {"reportes": [self.report.pk]}, format="json")
+            force_authenticate(request, user=self.user)
+            response = ReporteViewSet.as_view({"post": action})(request)
+            self.assertEqual(response.status_code, 200, response.data)
+        self.report.refresh_from_db()
+        self.assertEqual(self.report.estatus, "aprobado")
+        self.assertTrue(self.report.visible_cliente)
+
+    def test_approve_publish_sends_one_message_to_shared_recipient_and_is_idempotent(self):
+        self.user.is_superuser = True
+        self.user.is_active = True
+        self.user.save(update_fields=["is_superuser", "is_active"])
+        self.company.email = self.user.email
+        self.company.save(update_fields=["email"])
+        self.batch.contacto_email = self.user.email
+        self.batch.save(update_fields=["contacto_email"])
+        factory = APIRequestFactory()
+        for iteration in range(2):
+            request = factory.post("/", {"reportes": [self.report.pk]}, format="json")
+            force_authenticate(request, user=self.user)
+            response = ReporteViewSet.as_view({"post": "bulk_approve_publish"})(request)
+            self.assertEqual(response.status_code, 200, response.data)
+            self.assertEqual(len(mail.outbox), 1)
+            if iteration == 0:
+                self.assertIn("aprobado y visible", mail.outbox[0].body)
+        self.report.refresh_from_db()
+        self.assertTrue(self.report.visible_cliente)
+        self.assertEqual(self.report.estatus, "aprobado")
+
+    def test_bulk_publish_rejects_unapproved_report_without_changes(self):
+        self.user.is_superuser = True
+        self.user.save(update_fields=["is_superuser"])
+        request = APIRequestFactory().post("/", {"reportes": [self.report.pk]}, format="json")
+        force_authenticate(request, user=self.user)
+        response = ReporteViewSet.as_view({"post": "bulk_publish"})(request)
+        self.assertEqual(response.status_code, 400, response.data)
+        self.report.refresh_from_db()
+        self.assertFalse(self.report.visible_cliente)
+
+    def test_approve_and_publish_ten_samples_groups_notifications(self):
+        self.user.is_superuser = True
+        self.user.is_active = True
+        self.user.save(update_fields=["is_superuser", "is_active"])
+        reports = [self.report]
+        for number in range(2, 11):
+            sample = Muestra.objects.create(
+                lote=self.batch, fecha_toma=timezone.now(), usuario_registro=self.user,
+            )
+            reports.append(Reporte.objects.create(
+                consecutivo=f"COMBINED-{number}", muestra=sample, lote=self.batch,
+                version=1, fecha_emision=timezone.now(), usuario_emision=self.user,
+            ))
+        request = APIRequestFactory().post("/", {"reportes": [r.pk for r in reports]}, format="json")
+        force_authenticate(request, user=self.user)
+        response = ReporteViewSet.as_view({"post": "bulk_approve_publish"})(request)
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(len(mail.outbox), 3)
+        self.assertEqual(len({email.to[0] for email in mail.outbox}), 3)
+        for email in mail.outbox:
+            self.assertEqual(len(email.to), 1)
+            for report in reports:
+                self.assertIn(report.consecutivo, email.body)
+        self.assertEqual(Reporte.objects.filter(pk__in=[r.pk for r in reports], estatus="aprobado", visible_cliente=True).count(), 10)
+
+    def test_bulk_notifications_group_ten_reports_per_recipient(self):
+        self.user.is_superuser = True
+        self.user.is_active = True
+        self.user.save(update_fields=["is_superuser", "is_active"])
+        reports = [self.report]
+        for number in range(2, 11):
+            reports.append(Reporte.objects.create(
+                consecutivo=f"BULK-{number}", muestra=self.sample, lote=self.batch,
+                version=number, fecha_emision=timezone.now(), usuario_emision=self.user,
+            ))
+        ids = [report.pk for report in reports]
+        factory = APIRequestFactory()
+        for action in ("bulk_approve", "bulk_publish"):
+            mail.outbox.clear()
+            request = factory.post("/", {"reportes": ids}, format="json")
+            force_authenticate(request, user=self.user)
+            response = ReporteViewSet.as_view({"post": action})(request)
+            self.assertEqual(response.status_code, 200, response.data)
+            expected_recipients = 1 if action == "bulk_approve" else 2
+            self.assertEqual(len(mail.outbox), expected_recipients)
+            for email in mail.outbox:
+                self.assertEqual(len(email.to), 1)
+                for report in reports:
+                    self.assertIn(report.consecutivo, email.body)
+            self.assertEqual(response.data["notificacion"]["fallidos"], 0)
+
+    def test_bulk_notification_failure_does_not_undo_approval(self):
+        self.user.is_superuser = True
+        self.user.is_active = True
+        self.user.save(update_fields=["is_superuser", "is_active"])
+        request = APIRequestFactory().post("/", {"reportes": [self.report.pk]}, format="json")
+        force_authenticate(request, user=self.user)
+        with patch("apps.reporte.api.views.index.EmailMultiAlternatives.send", side_effect=OSError("SMTP unavailable")):
+            response = ReporteViewSet.as_view({"post": "bulk_approve"})(request)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["notificacion"]["fallidos"], 1)
+        self.report.refresh_from_db()
+        self.assertEqual(self.report.estatus, "aprobado")
+
+    def test_bulk_publication_does_not_include_other_customer_reports(self):
+        self.user.is_superuser = True
+        self.user.save(update_fields=["is_superuser"])
+        other_company = Empresa.objects.create(nombre="Otro cliente", email="otro@example.com")
+        other_batch = LoteMuestras.objects.create(cliente_empresa=other_company, fecha_envio=timezone.localdate(), usuario_registro=self.user)
+        other_sample = Muestra.objects.create(lote=other_batch, fecha_toma=timezone.now(), usuario_registro=self.user)
+        other_report = Reporte.objects.create(consecutivo="PRIVATE-OTHER", muestra=other_sample, lote=other_batch, version=1, fecha_emision=timezone.now(), usuario_emision=self.user)
+        for report in (self.report, other_report):
+            report.usuario_aprobacion = self.user
+            report.fecha_aprobacion = timezone.now()
+            report.estatus = "aprobado"
+            report.save(update_fields=["usuario_aprobacion", "fecha_aprobacion", "estatus"])
+        request = APIRequestFactory().post("/", {"reportes": [self.report.pk, other_report.pk]}, format="json")
+        force_authenticate(request, user=self.user)
+        response = ReporteViewSet.as_view({"post": "bulk_publish"})(request)
+        self.assertEqual(response.status_code, 200, response.data)
+        other_email = next(email for email in mail.outbox if email.to == ["otro@example.com"])
+        self.assertIn("PRIVATE-OTHER", other_email.body)
+        self.assertNotIn(self.report.consecutivo, other_email.body)
+        customer_email = next(email for email in mail.outbox if email.to == ["destino@example.com"])
+        self.assertIn(self.report.consecutivo, customer_email.body)
+        self.assertNotIn("PRIVATE-OTHER", customer_email.body)
 
     def test_tenant_sample_scope_excludes_another_company(self):
         other_company = Empresa.objects.create(nombre="Empresa ajena", email="ajena@example.com")

@@ -1,4 +1,5 @@
 from django.urls import path
+from .views.email_change import RequestEmailChange, ConfirmEmailChange
 
 from .views.security import (
     SecurityPermissionViewSet,
@@ -34,6 +35,8 @@ urlpatterns = [
     path("users/password-reset/", ForgotPasswordView.as_view(), name="password_reset"),
     path("users/password-reset/confirm/", PasswordResetConfirmView.as_view(), name="password_reset_confirm"),
     path("users/me/", CurrentUserView.as_view(), name="current-user"),
+    path("users/email-change/request/", RequestEmailChange.as_view(), name="request-email-change"),
+    path("users/email-change/confirm/", ConfirmEmailChange.as_view(), name="confirm-email-change"),
     path("security/permissions/", SecurityPermissionViewSet.as_view({"get": "list"}), name="security-permissions-list"),
     path("security/permissions/seed-defaults/", SecurityPermissionViewSet.as_view({"post": "seed_defaults"}), name="security-permissions-seed-defaults"),
     path("security/roles/", SecurityRoleViewSet.as_view({"get": "list", "post": "create"}), name="security-roles-list"),

@@ -107,7 +107,13 @@ class TrazabilidadViewSet(ActionPermissionMixin, viewsets.ReadOnlyModelViewSet):
         return queryset
 
     def get_queryset(self):
-        return self._filtered_queryset()
+        queryset = self._filtered_queryset()
+        requested = self.request.query_params.get("orden", "-creado_en")
+        allowed = {"creado_en", "accion", "tipo_entidad", "actor__email", "origen"}
+        field = requested[1:] if requested.startswith("-") else requested
+        if field not in allowed:
+            requested = "-creado_en"
+        return queryset.order_by(requested, "-id" if requested.startswith("-") else "id")
 
     @action(detail=False, methods=["get"])
     def summary(self, request):

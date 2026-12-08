@@ -2,6 +2,16 @@
 # It publishes only the ports needed from this computer: PostgreSQL for pgAdmin,
 # HTTP for the Next.js app and Daphne for WebSocket tests.
 services:
+  nginx:
+    # Local HTTP proxy only. Production TLS certificates live on the server
+    # and are deliberately not required or exposed by the local stack.
+    ports: !override
+      - "127.0.0.1:8080:80"
+    volumes: !override
+      - ./nginx/conf.d/local.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./globalIsc/staticfiles:/usr/src/globalIsc/staticfiles:ro
+
   db:
     ports:
       - "5433:5432"

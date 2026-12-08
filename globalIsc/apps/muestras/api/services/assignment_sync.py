@@ -52,32 +52,45 @@ class AssignmentSyncResult:
     instances: list[PruebaMuestra] = field(default_factory=list)
 
 
-def _suggest_criterion(item, sample):
+def _suggest_criterion(item, sample, cache):
     if item.get("criterio_evaluacion"):
         return item.get("criterio_evaluacion")
-    source = item.get("fuente_limite") or PruebaFuenteLimite.objects.filter(
-        prueba=item["prueba"], activo=True, deleted_at__isnull=True,
-        modo_seleccion="desde_muestra_editable",
-    ).first()
-    if not source:
+    key = id(item)
+    if key not in cache["criteria"]:
+        source = item.get("fuente_limite") or PruebaFuenteLimite.objects.filter(
+            prueba=item["prueba"], activo=True, deleted_at__isnull=True,
+            modo_seleccion="desde_muestra_editable",
+        ).first()
+        cache["criteria"][key] = [] if not source else [
+            (candidate, set(candidate.selecciones_catalogo.values_list("item_id", flat=True)))
+            for candidate in source.criterios.filter(activo=True, deleted_at__isnull=True)
+        ]
+    if not cache["criteria"][key]:
         return None
-    selected_items = set(
-        sample.atributos_tecnicos.filter(desconocido=False, item__isnull=False)
-        .values_list("item_id", flat=True)
-    )
-    for candidate in source.criterios.filter(activo=True, deleted_at__isnull=True).prefetch_related("selecciones_catalogo"):
-        required = set(candidate.selecciones_catalogo.values_list("item_id", flat=True))
+    selected_items = {attribute.item_id for attribute in cache["attributes"][sample.pk]}
+    for candidate, required in cache["criteria"][key]:
         if required and required.issubset(selected_items):
             return candidate
     return None
 
 
 
-def _suggest_sample_catalog_attribute(item, sample):
+def _suggest_sample_catalog_attribute(item, sample, cache):
     """Infer technical criterion from the sample when the test limit source uses a sample technical catalog."""
     if item.get("criterio_limite_item"):
         return None
 
+    key = id(item)
+    if key not in cache["sources"]:
+        cache["sources"][key] = _sample_catalog_sources(item)
+    for catalog, field in cache["sources"][key]:
+        for attribute in cache["attributes"][sample.pk]:
+            if attribute.catalogo_id == catalog.pk and (not field or attribute.campo_tecnico_id == field.pk):
+                return attribute
+    return None
+
+
+def _sample_catalog_sources(item):
     source_qs = PruebaFuenteLimite.objects.filter(
         pk=item["fuente_limite"].pk,
     ) if item.get("fuente_limite") else PruebaFuenteLimite.objects.filter(
@@ -93,6 +106,7 @@ def _suggest_sample_catalog_attribute(item, sample):
     if selected_catalog:
         source_qs = source_qs.filter(catalogo_fuente=selected_catalog)
 
+    pairs = []
     for source in source_qs:
         relations = list(source.catalogos_configurados.filter(activo=True).select_related(
             "catalogo", "campo_tecnico_muestra", "campo_tecnico_muestra__catalogo"
@@ -106,35 +120,24 @@ def _suggest_sample_catalog_attribute(item, sample):
             if not catalog:
                 continue
 
-            attrs = sample.atributos_tecnicos.filter(
-                catalogo=catalog,
-                desconocido=False,
-                item__isnull=False,
-            ).select_related("catalogo", "item", "campo_tecnico")
-
-            if getattr(field, "pk", None):
-                attrs = attrs.filter(campo_tecnico_id=field.pk)
-
-            attribute = attrs.first()
-            if attribute:
-                return attribute
-    return None
+            pairs.append((catalog, field))
+    return pairs
 
 
-def _assignment_values(item, *, sample, user, estado_asignacion, lote_predefinido, current=None):
+def _assignment_values(item, *, sample, user, estado_asignacion, lote_predefinido, cache, current=None):
     confirmed_at = None
     if estado_asignacion == "confirmada":
         confirmed_at = getattr(current, "fecha_confirmacion", None) or timezone.now()
 
     condition = item.get("condicion")
-    inferred_attribute = _suggest_sample_catalog_attribute(item, sample)
+    aplicar_limites = item.get("aplicar_limites") is not False
+    inferred_attribute = _suggest_sample_catalog_attribute(item, sample, cache) if aplicar_limites else None
     inferred_catalog = inferred_attribute.catalogo if inferred_attribute else None
     inferred_item = inferred_attribute.item if inferred_attribute else None
     explicit_catalog = item.get("criterio_limite_catalogo")
     explicit_item = item.get("criterio_limite_item")
     # Compatible con solicitudes en tránsito/anteriores al switch: solo False
     # desactiva límites; null o ausencia conserva el comportamiento histórico.
-    aplicar_limites = item.get("aplicar_limites") is not False
     return {
         "usuario_solicitud_id": user.pk,
         "equipo_configurado_id": getattr(item.get("equipo_prueba"), "pk", None),
@@ -149,7 +152,7 @@ def _assignment_values(item, *, sample, user, estado_asignacion, lote_predefinid
         "fecha_confirmacion": confirmed_at,
         "lote_predefinido_id": getattr(lote_predefinido, "pk", None),
         "fuente_limite_id": getattr(item.get("fuente_limite"), "pk", None) if aplicar_limites else None,
-        "criterio_evaluacion_id": getattr(_suggest_criterion(item, sample), "pk", None) if aplicar_limites else None,
+        "criterio_evaluacion_id": getattr(_suggest_criterion(item, sample, cache), "pk", None) if aplicar_limites else None,
         "criterio_limite_catalogo_id": getattr(explicit_catalog or inferred_catalog, "pk", None) if aplicar_limites else None,
         "criterio_limite_item_id": getattr(explicit_item or inferred_item, "pk", None) if aplicar_limites else None,
         "criterio_limite_escala_id": getattr(item.get("criterio_limite_escala"), "pk", None) if aplicar_limites else None,
@@ -174,6 +177,11 @@ def synchronize_batch_assignments(*, lote, muestras, pruebas, estado_asignacion,
     """Make assignments for the selected samples match the submitted desired state."""
     result = AssignmentSyncResult()
     sample_ids = [sample.pk for sample in muestras]
+    from apps.muestras.api.models.muestraAtributoTecnico.index import MuestraAtributoTecnico
+    attributes = {sample_id: [] for sample_id in sample_ids}
+    for attribute in MuestraAtributoTecnico.objects.filter(muestra_id__in=sample_ids, desconocido=False, item__isnull=False).select_related("catalogo", "item", "campo_tecnico").order_by("pk"):
+        attributes[attribute.muestra_id].append(attribute)
+    cache = {"attributes": attributes, "criteria": {}, "sources": {}}
     desired_test_ids = {item["prueba"].pk for item in pruebas}
 
     existing = list(
@@ -216,6 +224,7 @@ def synchronize_batch_assignments(*, lote, muestras, pruebas, estado_asignacion,
                 user=user,
                 estado_asignacion=estado_asignacion,
                 lote_predefinido=lote_predefinido,
+                cache=cache,
                 current=instance,
             )
             if instance is None:
